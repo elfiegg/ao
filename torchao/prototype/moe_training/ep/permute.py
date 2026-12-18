@@ -164,12 +164,53 @@ class _PermuteMXFP8FwdHPBwd(torch.autograd.Function):
         return grad_input, None, None, None, None, None
 
 
+def _append_padding_row(x: torch.Tensor) -> torch.Tensor:
+    return torch.vstack((x, x.new_zeros((1, x.shape[-1]))))
+
+
+class _PermuteWithPadding(torch.autograd.Function):
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(x, permuted_indices):
+        return _append_padding_row(x)[permuted_indices, :]
+
+    @staticmethod
+    def setup_context(ctx, inputs, _output):
+        x, permuted_indices = inputs
+        ctx.input_shape = x.shape
+        ctx.save_for_backward(permuted_indices)
+        ctx.save_for_forward(permuted_indices)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (permuted_indices,) = ctx.saved_tensors
+        rows, cols = ctx.input_shape
+        if torch.is_grad_enabled():
+            # The Triton store has no autograd rule. Use the eager gather's
+            # accumulating scatter when this backward is itself differentiated.
+            grad_padded = grad_output.new_zeros((rows + 1, cols)).index_put(
+                (permuted_indices,), grad_output, accumulate=True
+            )
+            return grad_padded[:-1], None
+        return _triton_permute_bwd(
+            grad_output.contiguous(), permuted_indices, rows, cols
+        ), None
+
+    @staticmethod
+    def jvp(ctx, grad_x, _grad_permuted_indices):
+        (permuted_indices,) = ctx.saved_tensors
+        return _append_padding_row(grad_x)[permuted_indices, :]
+
+
 def permute_and_pad(
     x: torch.Tensor,
     num_tokens_per_expert: torch.Tensor,
     ep_degree: int,
     num_local_experts: int,
     alignment: int,
+    *,
+    use_triton_for_bwd: bool = False,
 ):
     """
     Permute token groups from rank-major to expert-major order, and pad group sizes to alignment size,
@@ -181,9 +222,13 @@ def permute_and_pad(
         ep_degree: expert parallelism degree
         num_local_experts: number of local experts
         alignment: block size alignment
+        use_triton_for_bwd: opt in to direct stores for first-order CUDA BF16
+            gradients. Real rows occur once in the permutation. Padding rows
+            select an appended constant row and contribute no input gradient.
 
     Returns:
-        tuple: (input_shape, permuted tensor, permuted_indices, offsets)
+        tuple: (padded input shape, permuted tensor, permuted indices,
+            padded expert sizes, group offsets)
     """
     x_padded_per_expert = x.shape[0] + num_local_experts * alignment
     padded_max_len = _round_up(x_padded_per_expert, alignment)
@@ -201,9 +246,20 @@ def permute_and_pad(
             alignment,
         )
 
-    x = torch.vstack((x, x.new_zeros((1, x.shape[-1]))))
-    input_shape = x.shape
-    x = x[permuted_indices, :]
+    if (
+        use_triton_for_bwd
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.ndim == 2
+        and x.requires_grad
+        and torch.is_grad_enabled()
+    ):
+        input_shape = torch.Size((x.shape[0] + 1, x.shape[1]))
+        x = _PermuteWithPadding.apply(x, permuted_indices)
+    else:
+        x = _append_padding_row(x)
+        input_shape = x.shape
+        x = x[permuted_indices, :]
 
     return input_shape, x, permuted_indices, num_tokens_per_expert_padded, group_offsets
 
@@ -258,14 +314,17 @@ def _triton_permute_bwd(
     Backward pass for BF16 permute operation.
 
     Args:
-        grad_output: bf16 gradient tensor from upstream
+        grad_output: contiguous BF16 gradient tensor from upstream
         permuted_indices: permutation indices used in the forward pass
-        original_shape: original shape of the input (with extra padding row)
+        original_rows: original row count excluding the constant padding row
+        original_cols: original feature width
     Returns:
         grad_input: bf16 gradient tensor (unpermuted)
     """
     grad_rows, grad_cols = grad_output.shape
     output_buffer = grad_output.new_zeros((original_rows, original_cols))
+    if grad_rows == 0 or original_rows == 0 or original_cols == 0:
+        return output_buffer
     grid = lambda meta: (
         triton.cdiv(grad_rows, meta["BLOCK_ROWS"]),
         triton.cdiv(grad_cols, meta["BLOCK_COLS"]),
@@ -286,6 +345,13 @@ def _triton_permute_bwd(
 
 
 @triton.jit
+def _permute_matrix_offsets(rows, cols, width):
+    # The routing IDs fit int32 even when a wide activation has more than
+    # 2**31 elements. Widen before multiplying by its row stride.
+    return rows[:, None].to(tl.int64) * width + cols[None, :]
+
+
+@triton.jit
 def _triton_permute_bwd_kernel(
     grad_ptr,
     permuted_indices_ptr,
@@ -298,7 +364,7 @@ def _triton_permute_bwd_kernel(
     BLOCK_COLS: tl.constexpr,
     PADDING_VALUE: tl.constexpr = -1,
 ):
-    row_pid = tl.program_id(0)
+    row_pid = tl.program_id(0).to(tl.int64)
     col_pid = tl.program_id(1)
     row_offsets = row_pid * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
     col_offsets = col_pid * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
@@ -311,16 +377,19 @@ def _triton_permute_bwd_kernel(
 
     read_mask = (row_offsets[:, None] < grad_rows) & (col_offsets[None, :] < grad_cols)
     grad_values = tl.load(
-        grad_ptr + row_offsets[:, None] * grad_cols + col_offsets[None, :],
+        grad_ptr + _permute_matrix_offsets(row_offsets, col_offsets, grad_cols),
         mask=read_mask,
         other=PADDING_VALUE,
     )
 
-    write_mask = (dest_rows[:, None] != PADDING_VALUE) & (
-        col_offsets[None, :] < original_cols
+    write_mask = (
+        (dest_rows[:, None] >= 0)
+        & (dest_rows[:, None] < original_rows)
+        & (col_offsets[None, :] < original_cols)
     )
     tl.store(
-        output_buffer_ptr + dest_rows[:, None] * original_cols + col_offsets[None, :],
+        output_buffer_ptr
+        + _permute_matrix_offsets(dest_rows, col_offsets, original_cols),
         grad_values,
         mask=write_mask,
     )
